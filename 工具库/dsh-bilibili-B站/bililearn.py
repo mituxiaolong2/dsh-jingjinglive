@@ -497,7 +497,7 @@ def track_a3(bv: str, meta: dict) -> tuple[str, str, str]:
             if r.returncode != 0 or not audio.exists():
                 tail = ((r.stderr or "").strip().splitlines() or ["未知错误"])[-1][:140]
                 return "", f"音频下载失败：{tail}", ""
-    from_dir = str(Path(r"C:\Users\gl\.dsh\skills\video-content-inspector\scripts"))
+    from_dir = str(Path(r"%USERPROFILE%\.dsh\skills\video-content-inspector\scripts"))
     if from_dir not in sys.path:
         sys.path.insert(0, from_dir)
     try:

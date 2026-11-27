@@ -2,7 +2,7 @@
 
 B站学习 / 刷B站 / 登录模块。**这就是 dsh-bilibili 插件本体**（同一样东西，不再单独放 5.插件 根下）。
 
-> DSH 实际加载的是 `C:\Users\gl\.dsh\plugins\dsh-bilibili`（link）；这里是工作区完整副本。
+> DSH 实际加载的是 `%USERPROFILE%\.dsh\plugins\dsh-bilibili`（link）；这里是工作区完整副本。
 > **契约文件必须留本目录根**：`package.json` / `cordis.patch.yml` / `index.js` / `client.js` / `*.py` / `series-*`。
 
 ## 目录
