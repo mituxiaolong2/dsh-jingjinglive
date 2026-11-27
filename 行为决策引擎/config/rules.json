@@ -1,0 +1,38 @@
+{
+  "R3": {
+    "name": "天气",
+    "at": "07:30",
+    "enabled": false,
+    "action": "weather"
+  },
+  "R2": {
+    "name": "翻旧日记",
+    "at": "20:00",
+    "enabled": false,
+    "action": "old_diary"
+  },
+  "R5": {
+    "name": "翻云笔记",
+    "at": "21:00",
+    "enabled": false,
+    "action": "cloud_notes"
+  },
+  "R1": {
+    "name": "写日记",
+    "at": "22:30",
+    "enabled": false,
+    "action": "write_diary"
+  },
+  "R4": {
+    "name": "闲时找我",
+    "at": "*",
+    "enabled": false,
+    "action": "idle_chat"
+  },
+  "2A": {
+    "name": "自学习",
+    "at": "03:00",
+    "enabled": false,
+    "action": "self_study"
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "name": "dsh-memory",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "记忆体（鲸鲸自建）：设置里的一页「记忆体」——状态、任务、本地模型启停。",
+  "keywords": ["dsh", "dsh-plugin", "memory", "记忆体"],
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": false,
+      "inject": []
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "version": "0.1.0",
+  "private": true,
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "bilibili",
+    "learning"
+  ],
+  "type": "module",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js"
+  },
+  "description": "B站（鲸鲸自建）：学习取稿+额度+面板；第三部分本地模型刷B站收藏梗。",
+  "name": "dsh-bilibili",
+  "main": "./index.js",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": false,
+      "inject": []
+    }
+  }
+}

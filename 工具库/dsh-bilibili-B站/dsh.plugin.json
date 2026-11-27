@@ -1,0 +1,11 @@
+{
+  "description": "B站内容学习：取稿 + 额度 + 账号 + 设置面板",
+  "name": "dsh-bilibili",
+  "version": "0.1.0",
+  "entry": {
+    "inject": [
+      "tools"
+    ],
+    "name": "dsh-bilibili"
+  }
+}
