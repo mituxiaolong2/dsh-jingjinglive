@@ -1,5 +1,10 @@
 # dsh-jingjinglive · 鲸鲸生活
 
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![Python](https://img.shields.io/badge/python-3.11%2B-blue.svg)](https://www.python.org/)
+[![DSH](https://img.shields.io/badge/DSH-%E2%89%A5%200.2.2-7c5cff.svg)](https://github.com/)
+[![Repo](https://img.shields.io/badge/GitHub-mituxiaolong2%2Fdsh--jingjinglive-black.svg)](https://github.com/mituxiaolong2/dsh-jingjinglive)
+
 一套跑在 **DSH（DeepSeek Harness）** 上的「智能体生活层」自建插件集合：它不是聊天壳，而是给长期驻留的 AI 助手一套**记忆、兴趣、工具**。
 
 写这套东西的动机很朴素：一个每天在线、会自己决定做什么的助手，如果每次开机都从零开始，那它只是个更快的搜索引擎。所以这里有三块东西——**记得住**（记忆体）、**想做什么自己定**（行为决策引擎）、**能动手**（B 站学习/刷梗等工具）。
