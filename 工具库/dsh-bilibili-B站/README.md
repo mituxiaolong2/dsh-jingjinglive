@@ -235,6 +235,6 @@ dsh-bilibili-B站/
 - 触发：键鼠空闲 ≥20 分钟 + 未被停；计划任务「鲸鲸-刷B站(空闲时)」**每 5 分钟**判一次（原来 30 分钟，20 分钟阈值会被采样错开）。
 - 小窗：真开刷才弹，**常驻**直到点「我要用电脑」（等价于关窗 X）；点后停引擎、关窗、**停 20 分钟**后自动恢复。
 - 引擎：确认要刷才 `engine_start()`；只在真刷期间 `_gate_touch()` 续命（空跑不续命，否则引擎长期占 7.7GB）。
-- 判定流水：`C:\Users\gl\.dsh\bilibili\fun-run.log`（每次到点记一行跳过/开刷原因）。
-- 排障一条命令：`python -X utf8 C:\Users\gl\.dsh\plugins\dsh-bilibili\fun.py status`（看 `hint`）。
+- 判定流水：`%USERPROFILE%\.dsh\bilibili\fun-run.log`（每次到点记一行跳过/开刷原因）。
+- 排障一条命令：`python -X utf8 %USERPROFILE%\.dsh\plugins\dsh-bilibili\fun.py status`（看 `hint`）。
 - 已知坑：`_gate()` 曾指向 `记忆体\tools`（现 `记忆体\src`）；`-X utf8` 下 `tasklist` 解 GBK 崩 → `errors="replace"`；`stopped_by_user` 必须带 `stopped_until`。
