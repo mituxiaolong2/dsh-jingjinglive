@@ -26,21 +26,59 @@ from collections import Counter
 from datetime import date, datetime
 from pathlib import Path
 
-# ---- 2026-11-17 按需拉起本地模型（游戏时延后，空闲自动停）----
+# ---- 2026-12-04：改成"租约"模式（领了就必须还，不再靠空闲计时回收）----
+_lease_held = [False]
+
+
+def _gate():
+    try:
+        import sys as _sys
+        for _p in (r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活\记忆体\src",
+                   r"E:\DSH_tools\launcher"):
+            if _p not in _sys.path:
+                _sys.path.insert(0, _p)
+        import model_gate  # noqa: WPS433
+        return model_gate
+    except Exception:
+        return None
+
+
 def _ensure_model() -> None:
     """确保本地模型可用；显存被游戏占用时直接抛错跳过，不要死等。"""
     try:
-        import sys as _sys
-        _sys.path.insert(0, r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活\记忆体\tools")
-        import model_gate  # noqa: WPS433
-        rc = model_gate.ensure()
+        gate = _gate()
+        if gate is None:
+            return
+        acq = getattr(gate, "acquire_lease", None)
+        if callable(acq):
+            rc = int(acq("memory_audit", ttl_min=30))
+            if rc == 0:
+                _lease_held[0] = True
+        else:
+            rc = int(gate.ensure())
+            if rc == 0:
+                gate.touch()
+                _lease_held[0] = True
         if rc == 3:
             raise RuntimeError("显存被占用（在玩游戏），本地模型本次跳过")
-        model_gate.touch()
     except RuntimeError:
         raise
     except Exception:
         pass  # gate 本身坏了不该拖垮主流程
+
+
+def _release_model() -> None:
+    """体检结束就还租约；引擎由看门狗 2 分钟尾巴回收。"""
+    if not _lease_held[0]:
+        return
+    gate = _gate()
+    rel = getattr(gate, "release_lease", None) if gate is not None else None
+    if callable(rel):
+        try:
+            rel("memory_audit")
+        except Exception:
+            pass
+    _lease_held[0] = False
 
 
 
@@ -130,6 +168,13 @@ def summarize_sleeping(sleeping: list[dict], batch: int = 6) -> list[str]:
 
 
 def main() -> int:
+    try:
+        return _run()
+    finally:
+        _release_model()
+
+
+def _run() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--days", type=int, default=30)
     ap.add_argument("--no-llm", action="store_true")

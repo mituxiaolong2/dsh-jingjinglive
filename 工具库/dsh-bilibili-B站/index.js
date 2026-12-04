@@ -47,13 +47,12 @@ export async function apply(ctx) {
   const tools = [
     {
       name: 'bili_status',
-      description: 'B站内容学习的总状态：账号、碗数（1 碗=1 个视频，每天送 1 碗，每天最多 3 个）、今日已学、累计花掉的人民币、最近学习历史。',
-      parameters: {
-        model: { type: 'string', enum: ['api', 'local'], description: 'api（按碗）/ local（本地模型无限）。默认 api。' },
-      },
-      async run({ model = 'api' } = {}) {
-        const r = await runCli(['quota', 'status', '--model', model], 30_000);
-        return tryJson(r.out) || { ok: false, raw: r.out, err: r.err };
+      description: 'B站概览：账号登录状态、今天学了几个视频、累计花销、最近学过什么（已无「碗数/额度」概念）。',
+      parameters: {},
+      async run() {
+        const who = tryJson((await runCli(['whoami'], 30_000)).out) || {};
+        const hist = tryJson((await runCli(['learn', 'history'], 30_000)).out) || {};
+        return { ok: true, account: who, history: hist };
       },
     },
     {
@@ -70,55 +69,56 @@ export async function apply(ctx) {
         else if (poll) args.push('--qr-poll');
         else if (sessdata) args.push('--sessdata', String(sessdata));
         const r = await runCli(args, 120_000);
-        const j = tryJson(r.out);
-        return { ok: r.ok, data: j, text: r.out || r.err };
+        return { ok: r.ok, data: tryJson(r.out), text: r.out || r.err };
       },
     },
     {
       name: 'bili_learn',
-      description: '学习一个 B站视频（一条龙）：topics 看主题池 / refresh 刷候选 / pool 列候选 / pick 选片 / read 三轨取稿 / journal 写六字段手账 / persona 留一句认识 / question 给我留个问题。',
+      description: 'B站学习事件：自己挑 5 分钟以上的长视频看 → 三轨取稿（A1 平台字幕 → A2 官方 AI 文字 → A3 本地 whisper）→ 写六字段手账 → 结算。没有额度、没有主题池，选什么由我决定。',
       parameters: {
         action: { type: 'string', required: true,
-          enum: ['topics', 'set-topics', 'refresh', 'pool', 'pick', 'read', 'journal', 'persona', 'question', 'questions'],
-          description: '要做哪一步。' },
-        keys: { type: 'string', description: 'set-topics 用：逗号分隔的主题键（ai,code,science,human,society,exam,product,money,life,art）。' },
-        target: { type: 'string', description: 'read/pick/journal/question 用的 BV 号或链接。' },
+          enum: ['search', 'read', 'journal', 'start', 'finish', 'history', 'status', 'frames'],
+          description: 'search 搜视频 / read 取稿 / journal 写手账 / start 开学习会话 / finish 结算 / history 学习历史 / status 进行中会话 / frames 抽帧。' },
+        keyword: { type: 'string', description: 'search 用：关键词（可带「5分钟以上」这类描述）。' },
+        limit: { type: 'number', description: 'search 返回条数，默认 10。' },
+        target: { type: 'string', description: 'read/journal/frames 用：BV 号或链接。' },
+        asr: { type: 'boolean', description: 'read：没有字幕时是否用本地 whisper 转写（默认 true）。' },
+        count: { type: 'number', description: 'frames：抽几张，默认 8。' },
         encounter: { type: 'string', description: 'journal：遇见（事实）' },
         inference: { type: 'string', description: 'journal：推断（我的理解，可能错）' },
         revision: { type: 'string', description: 'journal：修正（推翻了什么）' },
         missing: { type: 'string', description: 'journal：缺失（我没看到什么）' },
         nextResponse: { type: 'string', description: 'journal：下次怎么回应' },
         authorView: { type: 'string', description: 'journal：作者观点' },
-        line: { type: 'string', description: 'persona：想留下的一句认识' },
-        text: { type: 'string', description: 'question：想问你的问题' },
       },
       async run(a = {}) {
         const action = String(a.action || '');
         let args = [];
-        if (action === 'topics') args = ['topics', 'get'];
-        else if (action === 'set-topics') args = ['topics', 'set', '--keys', String(a.keys || '')];
-        else if (action === 'refresh') args = ['pool', 'refresh'];
-        else if (action === 'pool') args = ['pool', 'list'];
-        else if (action === 'pick') args = ['pool', 'pick', '--bvid', String(a.target || '')];
-        else if (action === 'read') args = ['read', String(a.target || ''), '--asr'];
-        else if (action === 'journal') args = ['journal', '--bvid', String(a.target || ''),
-          '--encounter', String(a.encounter || ''), '--inference', String(a.inference || ''),
-          '--revision', String(a.revision || ''), '--missing', String(a.missing || ''),
-          '--next-response', String(a.nextResponse || ''), '--author-view', String(a.authorView || '')];
-        else if (action === 'persona') args = ['persona', '--line', String(a.line || ''), '--source', String(a.target || '')];
-        else if (action === 'question') args = ['question', 'add', '--bvid', String(a.target || ''), '--text', String(a.text || '')];
-        else if (action === 'questions') args = ['question', 'list'];
+        if (action === 'search') args = ['search', String(a.keyword || ''), '--limit', String(a.limit || 10)];
+        else if (action === 'read') {
+          args = ['read', String(a.target || '')];
+          if (a.asr !== false) args.push('--asr');
+        } else if (action === 'journal') {
+          args = ['journal', '--bvid', String(a.target || ''),
+            '--encounter', String(a.encounter || ''), '--inference', String(a.inference || ''),
+            '--revision', String(a.revision || ''), '--missing', String(a.missing || ''),
+            '--next-response', String(a.nextResponse || ''), '--author-view', String(a.authorView || '')];
+        } else if (action === 'start') args = ['learn', 'start', String(a.target || '')];
+        else if (action === 'finish') args = ['learn', 'finish'];
+        else if (action === 'history') args = ['learn', 'history'];
+        else if (action === 'status') args = ['learn', 'status'];
+        else if (action === 'frames') args = ['frames', String(a.target || ''), '--count', String(a.count || 8)];
         else return { ok: false, message: `未知 action：${action}` };
         const r = await runCli(args, 900_000);
-        return { ok: r.ok, text: r.out || r.err };
+        return { ok: r.ok, text: r.out || r.err, data: tryJson(r.out) };
       },
     },
     {
       name: 'bili_fun',
-      description: '刷 B站（第三部分，用本地 Bonsai，不花钱）：只在电脑空闲（20 分钟没键鼠操作）时刷 5 分钟内短视频，遇到梗就解读收藏；用户要用电脑时一键停并关本地模型。action: status / round / stop。',
+      description: '刷B站事件：用本地 Bonsai 刷 5 分钟内短视频、遇到梗就收藏（不花钱）。什么时候刷由我自己决定；如果用户正在打游戏（显存 >4GB）或正在用电脑，会自动延后。action: status / round / stop。',
       parameters: {
         action: { type: 'string', required: true, enum: ['status', 'round', 'stop'],
-          description: 'status 看状态；round 刷一轮；stop 停刷并关闭本地模型。' },
+          description: 'status 看状态与延后原因；round 刷一轮；stop 立刻停并关本地模型（用户要用电脑）。' },
       },
       async run({ action = 'status' } = {}) {
         const args = action === 'round' ? ['loop', '--once'] : (action === 'stop' ? ['stop'] : ['status']);
@@ -173,11 +173,9 @@ export async function apply(ctx) {
 
     try {
       if (route === '/status' && (method === 'GET' || method === 'HEAD')) {
-        const model = url.searchParams.get('model') || 'api';
-        const r = await runCli(['quota', 'status', '--model', model], 30_000);
-        const st = tryJson(r.out) || {};
+        const hist = tryJson((await runCli(['learn', 'history'], 30_000)).out) || {};
         const who = tryJson((await runCli(['whoami'], 30_000)).out) || {};
-        return send(200, { status: st, account: who });
+        return send(200, { history: hist, account: who });
       }
       if (route === '/login' && method === 'POST') {
         const body = await readBody();
@@ -219,50 +217,12 @@ export async function apply(ctx) {
         const j = tryJson(r.out) || {};
         return send(200, { ok: r.ok, code: j.code, saved: j.saved, who: j.who, message: j.message || (r.out || r.err) });
       }
-      if (route === '/topics' && (method === 'GET' || method === 'HEAD')) {
-        const r = await runCli(['topics', 'get'], 30_000);
-        return send(200, tryJson(r.out) || { ok: false });
-      }
-      if (route === '/topics' && method === 'POST') {
-        const body = await readBody();
-        const keys = Array.isArray(body.keys) ? body.keys.join(',') : String(body.keys || '');
-        const r = await runCli(['topics', 'set', '--keys', keys], 30_000);
-        return send(200, { ok: r.ok, message: r.out || r.err });
-      }
-      if (route === '/pool' && (method === 'GET' || method === 'HEAD')) {
-        const r = await runCli(['pool', 'list'], 60_000);
-        return send(200, { ok: r.ok, text: r.out || '' });
-      }
-      if (route === '/pool' && method === 'POST') {
-        const body = await readBody();
-        if (body.action === 'pick') {
-          const r = await runCli(['pool', 'pick', '--bvid', String(body.bvid || '')], 30_000);
-          return send(200, { ok: r.ok, message: r.out || r.err });
-        }
-        const r = await runCli(['pool', 'refresh'], 180_000);
-        return send(200, { ok: r.ok, message: r.out || r.err });
-      }
       if (route === '/journal' && method === 'POST') {
         const b = await readBody();
         const r = await runCli(['journal', '--bvid', String(b.bvid || ''),
           '--encounter', String(b.encounter || ''), '--inference', String(b.inference || ''),
           '--revision', String(b.revision || ''), '--missing', String(b.missing || ''),
           '--next-response', String(b.nextResponse || ''), '--author-view', String(b.authorView || '')], 60_000);
-        return send(200, { ok: r.ok, message: r.out || r.err });
-      }
-      if (route === '/persona' && method === 'POST') {
-        const b = await readBody();
-        const r = await runCli(['persona', '--line', String(b.line || ''), '--source', String(b.bvid || '')], 30_000);
-        return send(200, { ok: r.ok, message: r.out || r.err });
-      }
-      if (route === '/questions' && (method === 'GET' || method === 'HEAD')) {
-        const r = await runCli(['question', 'list'], 30_000);
-        return send(200, tryJson(r.out) || { ok: false });
-      }
-      if (route === '/questions' && method === 'POST') {
-        const b = await readBody();
-        const r = await runCli(['question', 'add', '--bvid', String(b.bvid || ''),
-          '--text', String(b.text || '')], 30_000);
         return send(200, { ok: r.ok, message: r.out || r.err });
       }
       if (route === '/fun' && (method === 'GET' || method === 'HEAD')) {
@@ -274,12 +234,6 @@ export async function apply(ctx) {
         const r = await execFileAsync('python', ['-X', 'utf8', join(HERE, 'fun.py'), 'stop'],
           { timeout: 120_000, windowsHide: true }).catch(e => ({ stdout: e?.stdout || '' }));
         return send(200, tryJson((r.stdout || '').trim()) || { ok: true });
-      }
-      if (route === '/quota' && method === 'POST') {
-        const body = await readBody();
-        const tier = ['small', 'big', 'huge'].includes(body.tier) ? body.tier : 'small';
-        const r = await runCli(['quota', 'add', '--tier', tier], 30_000);
-        return send(200, { ok: r.ok, message: r.out || r.err });
       }
       if (route === '/read' && method === 'POST') {
         const body = await readBody();

@@ -35,7 +35,7 @@ BASE = Path(__file__).resolve().parents[2]   # 行为决策引擎/
 DATA = Path(r"E:\DSH_tools\launcher\data")
 RULES = BASE / "config" / "rules.json"
 STATE = BASE / "config" / "state.json"
-JOURNAL = Path.home() / ".dsh" / "journal" / "手账"
+JOURNAL = Path(r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活\小本本\手账")
 WECHAT = Path.home() / ".dsh" / "profiles" / "web" / "node_modules" / "dsh-wechat-plugin" / "cli.js"
 
 QUIET_START, QUIET_END = 23, 8

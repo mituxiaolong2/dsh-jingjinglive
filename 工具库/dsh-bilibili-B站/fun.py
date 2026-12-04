@@ -32,7 +32,7 @@ from pathlib import Path
 
 CREATE_NO_WINDOW = 0x08000000  # 子进程不弹黑窗
 WINDOW_LINGER = 45             # （历史）自动小窗停留秒数；现在窗口常驻，只点按钮才关
-RESUME_AFTER_MIN = 20          # 点「我要用电脑」后停多久：下个空闲时段（20 分钟）就恢复
+RESUME_AFTER_MIN = 10          # 点「我要用电脑」后停多久：你离开 10 分钟就恢复（2026-11-28 同步改 10）
 
 HOME = Path.home()
 DSH = HOME / ".dsh"
@@ -40,19 +40,17 @@ DATA = DSH / "bilibili"
 STATE = DATA / "fun-state.json"
 RUNLOG = DATA / "fun-run.log"      # 每次到点的判定流水（排查用，超 500KB 自动轮转）
 LIVE = Path(r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活")
-MEMES = LIVE / "小本本" / "B站梗" / "memes.jsonl"          # 梗库
-BONSAI_LOG = LIVE / "小本本" / "B站梗" / "bonsai-calls.jsonl"  # 本地模型调用流水（prompt+素材+原文）
-FUN_DIR = LIVE / "小本本" / "刷B站"                    # 刷B站：按日期分文件（与学习手账分开）
-MEME_DIR = LIVE / "小本本" / "B站梗"          # 梗：每天一个 md（原始数据仍在 memes.jsonl）
+MEMES = Path(r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活\小本本\B站梗") / "memes.jsonl"          # 梗库
+BONSAI_LOG = Path(r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活\小本本\B站梗") / "bonsai-calls.jsonl"  # 本地模型调用流水（prompt+素材+原文）
+FUN_DIR = Path(r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活\小本本\刷B站")                    # 刷B站：按日期分文件（与学习手账分开）
+MEME_DIR = Path(r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活\小本本\B站梗")          # 梗：每天一个 md（原始数据仍在 memes.jsonl）
 MEMEPACK_DIR = Path(r"E:\DSH_work\5.插件\dsh-memepack-表情包")  # 表情包库（2026-11-26 独立项目，只存B站来源）
 SEEN = DATA / "seen.json"             # 刷过的 BV，防重复
 FUN_PID = DATA / "fun.pid"
 WINDOW_PID = DATA / "fun-window.pid"   # 小窗进程（--once 轮次里弹的那个）           # 常驻刷的进程锁             # 刷过的 BV，防重复
-IDLE_MIN = float(os.environ.get("FUN_IDLE_MIN", "20"))  # 空闲多少分钟才开刷（可用 FUN_IDLE_MIN 覆盖，测试用）
+IDLE_MIN = float(os.environ.get("FUN_IDLE_MIN", "10"))  # 你离开电脑多少分钟就可以刷（2026-11-28 由 20 改 10）
 GAP_MIN = float(os.environ.get("FUN_GAP_MIN", "20"))     # 两轮之间至少隔多久（采样 5 分钟一次，但不必 5 分钟刷一轮）
 DAILY_MAX_ROUNDS = int(os.environ.get("FUN_DAILY_MAX", "18"))  # 每天最多刷几轮（每轮 3 条，≈54 条/天封顶）
-WIN_START = int(os.environ.get("FUN_WIN_START", "8"))   # 只在 08:00–24:00 刷（2026-11-27 用户要求）
-WIN_END = int(os.environ.get("FUN_WIN_END", "24"))      # 半夜睡着也照刷=白跑，夜里不开工
 SHORT_MAX_SEC = 300                   # 只看 5 分钟内
 LOCAL_API = "http://127.0.0.1:8091/v1/chat/completions"
 LOCAL_MODEL = "bonsai2-27b"
@@ -119,15 +117,6 @@ def _pause_until_next_morning() -> str:
     return until
 
 
-def in_active_hours() -> bool:
-    """现在是否在允许刷的时间窗内（默认 08:00–24:00，可用 FUN_WIN_START/FUN_WIN_END 覆盖）"""
-    h = datetime.now().hour
-    if WIN_START == WIN_END:
-        return True
-    if WIN_START < WIN_END:
-        return WIN_START <= h < WIN_END
-    return h >= WIN_START or h < WIN_END   # 跨午夜窗口
-
 
 def _blocked() -> str:
     """返回停止原因；空串表示可以刷。过期的停止会自动解除。"""
@@ -182,6 +171,26 @@ def engine_alive() -> bool:
         return False
 
 
+GPU_BUSY_MIB = int(os.environ.get("FUN_GPU_BUSY_MIB", "4096"))   # 显存 > 4096MB(4GB) 才算你在玩游戏；低于它一律照刷
+
+
+def gpu_used_mib() -> int:
+    """当前显存占用（MiB）。查不到就当 0（不因读不到就罢工）。"""
+    try:
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.used", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, timeout=8,
+                           creationflags=CREATE_NO_WINDOW, errors="replace")
+        first = (r.stdout or "").strip().splitlines()[0]
+        return int(float(first.strip()))
+    except Exception:
+        return 0
+
+
+def gpu_busy() -> bool:
+    """显存被占（> GPU_BUSY_MIB）＝ 大概率在打游戏，别抢卡。"""
+    return gpu_used_mib() > GPU_BUSY_MIB
+
+
 def _gate():
     """惰性导入记忆体的 model_gate（按需拉起 + 空闲回收 + 游戏避让）。"""
     try:
@@ -198,15 +207,62 @@ def _gate():
         return None
 
 
+# 2026-12-04：改成"租约"模式。
+# 原来只 ensure + touch，靠 model_gate 的空闲计时回收；而 idle 判断依赖老 state 文件，
+# 一旦有别的程序也起引擎就永远算不空闲。现在由刷B站自己领租约、自己释放，
+# 别人（DSH 直连、手动启动）不再被这个流程牵连。
+LEASE_OWNER = "bili_fun"
+LEASE_TTL_MIN = 20
+_lease_held = [False]
+
+
+def _gate_acquire(ttl_min: int = LEASE_TTL_MIN) -> int:
+    gate = _gate()
+    if gate is None:
+        return -1
+    acq = getattr(gate, "acquire_lease", None)
+    if callable(acq):
+        rc = int(acq(LEASE_OWNER, ttl_min=ttl_min))
+        if rc == 0:
+            _lease_held[0] = True
+        return rc
+    # 老版 model_gate 没有租约：退回 ensure + touch
+    rc = int(gate.ensure())
+    if rc == 0:
+        try:
+            gate.touch()
+        except Exception:
+            pass
+        _lease_held[0] = True
+    return rc
+
+
+def _gate_release() -> None:
+    """刷完就还租约。写 released_at 后由看门狗的 2 分钟尾巴收尾，不立刻杀引擎。"""
+    if not _lease_held[0]:
+        return
+    gate = _gate()
+    rel = getattr(gate, "release_lease", None) if gate is not None else None
+    if callable(rel):
+        try:
+            rel(LEASE_OWNER)
+        except Exception:
+            pass
+    _lease_held[0] = False
+
+
 def engine_start() -> bool:
     if engine_alive():
         _gate_touch()
+        if not _lease_held[0]:
+            if _gate_acquire() == 0:
+                _lease_held[0] = True
         return True
     gate = _gate()
     if gate is not None:
-        rc = gate.ensure()
+        rc = _gate_acquire()
         if rc == 0:
-            gate.touch()
+            _lease_held[0] = True
             return True
         return False
     # 2026-11-27：删掉「退回去启动 `C:\ninfer-start.cmd`」的兜底。
@@ -488,20 +544,28 @@ def _clean_line(text: str) -> str:
 def meme_round(require_idle: bool = True) -> dict:
     """刷一轮：挑视频 → 本地模型解读 → 有趣的梗收藏。
 
-    require_idle=True 时才检查空闲（规则引擎用）；一旦在刷，就靠小窗按钮停，
-    不再用键鼠活动打断（2026-11-15 用户改）。
+    2026-11-28 改版：**不再自己定时触发**（原来是「每 30 分钟采样 + 空闲 20 分钟就刷」）。
+    现在由行为决策引擎决定何时调用；本函数只守两条物理闸：
+      ① 显存 > GPU_BUSY_MIB(4GB) → 你在打游戏，延后
+      ② 键鼠空闲 < IDLE_MIN(20 分钟) → 你在用电脑，延后
+    一旦开刷就靠小窗按钮停，不用键鼠活动打断（2026-11-15 用户改）。
 
     2026-11-26 修：保活必须放在「真开刷」之后。原来一进函数就 gate.touch()，
     结果每 30 分钟一次的空跑也在给引擎续命，空闲回收永远等不到 10 分钟，
     引擎就长期占着 7.6GB 显存（用户看到「模型起来了但没在刷」就是这么来的）。
     """
-    if require_idle and not is_idle():
-        return {"ok": False, "reason": f"电脑不空闲（空闲 {idle_seconds()/60:.1f} 分钟 < {IDLE_MIN}）"}
+    if require_idle:
+        # 2026-11-28 改：刷不刷由行为决策决定，这里只守两个「现在不能刷」的物理条件。
+        used = gpu_used_mib()
+        if used > GPU_BUSY_MIB:
+            return {"ok": False, "deferred": True,
+                    "reason": f"显存 {used}MB > {GPU_BUSY_MIB}MB（你大概在打游戏），延后；玩完又空闲了我再刷"}
+        if not is_idle():
+            return {"ok": False, "deferred": True,
+                    "reason": f"你正在用电脑（空闲 {idle_seconds()/60:.1f} 分钟 < {IDLE_MIN:.0f}），延后"}
     _why = _blocked()
     if _why:
         return {"ok": False, "reason": _why}
-    if not in_active_hours():
-        return {"ok": False, "reason": f"不在时间窗（{WIN_START:02d}:00–{WIN_END:02d}:00），夜里不刷"}
     # 2026-11-26 补：采样间隔 5 分钟 ≠ 每 5 分钟刷一轮。
     # 任务改为 5 分钟一采样是为了在「他离开的那一小时」里能命中空闲窗口，
     # 但真开刷仍要守「两轮间隔 GAP_MIN」和「每天 DAILY_MAX_ROUNDS 轮」两个闸。
@@ -622,6 +686,8 @@ def meme_round(require_idle: bool = True) -> dict:
         _bump_rounds()   # 今日轮次 +1（日上限用）
     except Exception:
         pass
+    # 2026-12-04：这一轮用完就把租约还掉，不再让引擎空转等看门狗。
+    _gate_release()
     return {"ok": True, "memes": picked, "note": "梗已收藏到 memes.jsonl"}
 
 
@@ -699,6 +765,7 @@ def main() -> int:
     a = ap.parse_args()
 
     if a.cmd == "status":
+        _ = _blocked()   # 2026-12-02：先让过期的「停到 X 点」自动解除，免得状态里一直挂着 true
         s = state()
         loop_alive = False
         try:
@@ -730,7 +797,15 @@ def main() -> int:
                 subprocess.run(["taskkill", "/PID", str(pid), "/F"], capture_output=True, timeout=20, creationflags=CREATE_NO_WINDOW)
         except Exception:
             pass
-        ok = engine_stop()
+        _gate_release()          # 先还租约（写 released_at）
+        ok = engine_stop()       # 再立刻关引擎（要么用电脑，要么明确不要）
+        try:
+            _g = _gate()
+            _clr = getattr(_g, "clear_lease", None) if _g is not None else None
+            if callable(_clr):
+                _clr()           # 租约文件也清掉，免得看门狗反复判「无引擎有租约」
+        except Exception:
+            pass
         set_state(engine=engine_alive())
         print(json.dumps({"ok": True, "engine_off": ok}, ensure_ascii=False))
         return 0
@@ -738,13 +813,7 @@ def main() -> int:
         if a.once:
             _idle_min = idle_seconds() / 60
             _why = _blocked()
-            if not in_active_hours():
-                _log_run(f"跳过：不在时间窗（{WIN_START:02d}:00–{WIN_END:02d}:00），夜里不刷")
-                print(json.dumps({"ok": False, "reason": "不在时间窗"}, ensure_ascii=False))
-                return 0
-            if _idle_min < IDLE_MIN:
-                _log_run(f"跳过：空闲 {_idle_min:.1f} 分钟 < {IDLE_MIN}")
-            elif _why:
+            if _why:
                 _log_run(f"跳过：{_why}")
             # 2026-11-26 修：原来先写「开刷」再调 meme_round，结果被间隔/日上限闸拦下时
             # 日志里会前后矛盾（开刷 + 跳过）。改成先跑、按结果写一行。

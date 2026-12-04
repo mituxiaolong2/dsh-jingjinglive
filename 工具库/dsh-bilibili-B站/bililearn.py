@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sqlite3
 import subprocess
@@ -40,6 +41,8 @@ DSH = HOME / ".dsh"
 DATA = DSH / "bililearn"
 DB = DATA / "bililearn.db"
 COOKIE = DATA / "credential.json"
+SESSION = DATA / "session.json"
+USAGE = DSH / ".dshw-usage.json"
 READINGS = DATA / "readings"
 MEM = DSH / "memory"
 
@@ -52,9 +55,6 @@ UA = {
 }
 
 # 额度是"零食"不是钱：单位 = 碗（1 碗 = 1 个视频）
-TIERS = {"small": 1, "big": 3, "huge": 5}
-DAILY_FREE = 1          # 每天保底 1 碗
-DAILY_LIMIT = 3         # 每天最多看 3 个
 BV_RE = re.compile(r"(BV[0-9A-Za-z]{10})")
 
 # 取稿三轨
@@ -446,6 +446,110 @@ def _find_ffmpeg() -> tuple[str, str]:
     return "ffmpeg", ""
 
 
+def _faster_whisper_transcribe(audio: Path, out_dir: Path) -> tuple[str, str]:
+    """A3 兜底：用 faster-whisper（pip 包，本机已装 1.2.1）转写。
+
+    2026-12-02 加：原来只走 whisper.cpp 的 whisper-cli，但本机没装它，
+    遇到「无 CC 视频」就彻底学不了。faster-whisper 能直接吃 ffmpeg 出来的 wav。
+    - 模型默认 small（约 460MB），可用环境变量 ASR_MODEL 改（medium/large-v3 更准更慢）
+    - HF 下不动时走 hf-mirror（HF_ENDPOINT）
+    - 显存够（≥2.5GB 空闲）用 cuda/float16，否则 cpu/int8
+    """
+    os.environ.setdefault("HF_ENDPOINT", "https://hf-mirror.com")
+    ffmpeg, _ = _find_ffmpeg()
+    if not ffmpeg:
+        return "", "找不到 ffmpeg，无法转 wav"
+    wav = out_dir / "audio16k.wav"
+    if not wav.exists():
+        r = subprocess.run([ffmpeg, "-y", "-i", str(audio), "-ar", "16000", "-ac", "1", str(wav)],
+                           capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, timeout=900)
+        if r.returncode != 0 or not wav.exists():
+            return "", f"ffmpeg 转 wav 失败：{(r.stderr or '')[-120:]}"
+
+    device, ctype = "cpu", "int8"
+    try:
+        q = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, creationflags=CREATE_NO_WINDOW, timeout=20)
+        free_mb = int((q.stdout or "0").strip().splitlines()[0])
+        if free_mb >= 2500:
+            device, ctype = "cuda", "float16"
+    except Exception:
+        pass
+
+    size = os.environ.get("ASR_MODEL") or ("medium" if device == "cuda" else "small")
+    # ctranslate2 的 cuda 需要 cublas/cudnn 的 dll（pip 的 nvidia-* 包自带，在 nvidia/<pkg>/bin 下）
+    # 注意：这些是 namespace 包，__file__ 是 None，必须走 __path__
+    if device == "cuda":
+        try:
+            import nvidia.cublas as _cublas
+            import nvidia.cudnn as _cudnn
+            _added = []
+            for _m in (_cublas, _cudnn):
+                for _root in list(getattr(_m, "__path__", [])):
+                    for _sub in ("bin", "lib"):
+                        _d = Path(_root) / _sub
+                        if _d.exists():
+                            os.add_dll_directory(str(_d))
+                            _added.append(str(_d))
+            if not _added:
+                raise RuntimeError("没找到 cublas/cudnn 的 bin 目录")
+            os.environ["PATH"] = os.pathsep.join(_added + [os.environ.get("PATH", "")])
+        except Exception as _exc:  # 没装就退 cpu，不炸
+            print(f"  · cublas/cudnn 没就绪（{type(_exc).__name__}: {_exc}）→ 退 cpu")
+            device, ctype = "cpu", "int8"
+
+    print(f"  · faster-whisper：{size} / {device}")
+    from faster_whisper import WhisperModel  # 延迟导入，没装时不影响其它轨
+    # 不用 PyAV 解码（1.2.1 与本机 av 版本不兼容：metadata_errors 参数不存在）→ 自己读 wav
+    import wave
+
+    import numpy as np
+    with wave.open(str(wav), "rb") as wf:
+        sr = wf.getframerate()
+        raw = wf.readframes(wf.getnframes())
+    samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+    if sr != 16000:
+        return "", f"wav 采样率 {sr} 不是 16000"
+
+    def _run(model_):
+        segs, info_ = model_.transcribe(
+            samples, language="zh", vad_filter=True, beam_size=1,
+            initial_prompt="以下是普通话内容，请用简体中文输出。",
+        )
+        rows = []
+        for seg in segs:  # 迭代里才会真正跑 cuda，所以必须在这里消费完
+            t = (seg.text or "").strip()
+            if t:
+                rows.append((seg.start, seg.end, t))
+        return rows
+
+    model = WhisperModel(size, device=device, compute_type=ctype)
+    try:
+        rows = _run(model)
+    except RuntimeError as exc:
+        msg = str(exc)
+        if device == "cuda" and ("cublas" in msg or "cudnn" in msg or "CUDA" in msg):
+            print(f"  · cuda 不可用（{msg[:60]}）→ 退 cpu/int8")
+            device, ctype = "cpu", "int8"
+            model = WhisperModel(size, device=device, compute_type=ctype)
+            rows = _run(model)
+        else:
+            raise
+
+    def fmt(sec: float) -> str:
+        m, s = divmod(int(sec), 60)
+        h, m = divmod(m, 60)
+        return f"{h:02d}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
+
+    lines_out = [f"[{fmt(a)} → {fmt(b)}] {t}" for a, b, t in rows]
+    if not lines_out:
+        return "", "转写结果为空"
+    text = "\n".join(lines_out)
+    timed = out_dir / "transcript_timed.txt"
+    timed.write_text(text, encoding="utf-8")
+    return text, f"ok（faster-whisper {size}·{device}，专名可能听错）"
+
+
 def track_a3(bv: str, meta: dict) -> tuple[str, str, str]:
     """A3：本地 ASR（yt-dlp 下音频 → whisper）。返回 (text, note, audio_path)。"""
     out_dir = READINGS / bv
@@ -497,16 +601,22 @@ def track_a3(bv: str, meta: dict) -> tuple[str, str, str]:
             if r.returncode != 0 or not audio.exists():
                 tail = ((r.stderr or "").strip().splitlines() or ["未知错误"])[-1][:140]
                 return "", f"音频下载失败：{tail}", ""
-    from_dir = str(Path(r"%USERPROFILE%\.dsh\skills\video-content-inspector\scripts"))
+    from_dir = str(Path(r"C:\Users\gl\.dsh\skills\video-content-inspector\scripts"))
     if from_dir not in sys.path:
         sys.path.insert(0, from_dir)
+    whisper_err = ""
     try:
         from video_inspect import transcribe  # type: ignore
         res = transcribe(str(audio), str(out_dir), lang="zh", prefer_gpu=True)
     except Exception as exc:
-        return "", f"whisper 调不起来：{type(exc).__name__}: {exc}", str(audio)
+        whisper_err = f"{type(exc).__name__}: {exc}"
+        res = None
     if not res:
-        return "", "转写失败", str(audio)
+        # whisper.cpp 缺 → 退 faster-whisper（2026-12-02）
+        text, note = _faster_whisper_transcribe(audio, out_dir)
+        if text:
+            return text, note + (f"（whisper-cli 不可用：{whisper_err[:60]}）" if whisper_err else ""), str(audio)
+        return "", f"whisper 调不起来：{whisper_err or '无输出'}；faster-whisper 也失败：{note}", str(audio)
     text = Path(res["timed_path"]).read_text(encoding="utf-8", errors="ignore")
     return text, "ok（机器转写：专名/术语可能听错）", str(audio)
 
@@ -591,120 +701,6 @@ def frames_of(bv: str, count: int = 8, cols: int = 2, width: int = 640) -> dict:
             "hint": f"用 read_image 看这张图：{target}"}
 
 
-# ================= ② 主题池与候选 =================
-
-TOPICS = {
-    "ai": "AI 与模型", "code": "编程与工程", "science": "科学与自然",
-    "human": "人文与历史", "society": "社会与时政", "exam": "考编与考试",
-    "product": "产品与设计", "money": "商业与经济", "life": "生活与手艺",
-    "art": "艺术与影像",
-}
-MIN_SEC, MAX_SEC = 300, 3600      # 5–60 分钟
-MIN_PLAY = 10000
-
-
-def cfg_get(k: str, default=""):
-    con = db()
-    row = con.execute("SELECT v FROM config WHERE k=?", (k,)).fetchone()
-    con.close()
-    return json.loads(row[0]) if row else default
-
-
-def cfg_set(k: str, v) -> None:
-    con = db()
-    con.execute("INSERT OR REPLACE INTO config(k,v,at) VALUES(?,?,?)",
-                (k, json.dumps(v, ensure_ascii=False), now_iso()))
-    con.commit()
-    con.close()
-
-
-def topics_get() -> dict:
-    sel = cfg_get("topics", ["ai", "exam"])
-    return {"all": TOPICS, "selected": sel}
-
-
-def topics_set(keys: list[str]) -> dict:
-    sel = [k for k in keys if k in TOPICS]
-    cfg_set("topics", sel)
-    return {"ok": True, "selected": sel}
-
-
-def pool_refresh(per_topic: int = 6) -> dict:
-    """按已选主题搜索，过滤时长/播放，写进候选池。"""
-    # 刷池只是搜索，不消耗学习次数/碗；只有真"学"才扣
-    sel = topics_get()["selected"]
-    if not sel:
-        return {"ok": False, "message": "还没选主题（面板里勾几个）"}
-    cookie = cookie_header()
-    added = 0
-    con = db()
-    def secs_of(text: str) -> int:
-        parts = str(text or "").split(":")
-        try:
-            nums = [int(x) for x in parts]
-        except ValueError:
-            return 0
-        if len(nums) == 2:
-            return nums[0] * 60 + nums[1]
-        if len(nums) == 3:
-            return nums[0] * 3600 + nums[1] * 60 + nums[2]
-        return 0
-
-    for key in sel:
-        kw = TOPICS[key]
-        for dur_code in ("2", "3"):   # 2 = 10–30 分钟，3 = 30–60 分钟
-            try:
-                params = wbi_sign({"search_type": "video", "keyword": kw, "page": 1,
-                                   "order": "totalrank", "duration": dur_code}, cookie)
-                url = f"{API}/x/web-interface/wbi/search/type?" + urllib.parse.urlencode(params)
-                j = http_json(url, cookie)
-            except Exception:
-                continue
-            for it in ((j.get("data") or {}).get("result") or []):
-                bv = it.get("bvid") or ""
-                if not bv:
-                    continue
-                dur = secs_of(it.get("duration"))
-                play = int(it.get("play") or 0)
-                if not (MIN_SEC <= dur <= MAX_SEC) or play < MIN_PLAY:
-                    continue
-            # 已经取过稿/学过的，不再进候选池（避免重复学）
-            if con.execute("SELECT 1 FROM readings WHERE bvid=?", (bv,)).fetchone():
-                continue
-            con.execute("INSERT OR REPLACE INTO candidates(bvid,title,up,duration,play,topic,pubdate,picked,at) "
-                        "VALUES(?,?,?,?,?,?,?,NULL,?)",
-                        (bv, re.sub(r"<[^>]+>", "", it.get("title") or ""), it.get("author"),
-                         dur, play, key, int(it.get("pubdate") or 0), now_iso()))
-            added += 1
-            if added >= per_topic * len(sel):
-                break
-    con.commit()
-    total = con.execute("SELECT COUNT(*) FROM candidates WHERE picked IS NULL").fetchone()[0]
-    con.close()
-    return {"ok": True, "added": added, "pool": total}
-
-
-def pool_list(limit: int = 15) -> list[dict]:
-    con = db()
-    rows = con.execute("SELECT bvid,title,up,duration,play,topic FROM candidates "
-                       "WHERE picked IS NULL "
-                       "ORDER BY COALESCE(pubdate,0) DESC, play DESC LIMIT ?", (limit,)).fetchall()
-    con.close()
-    return [{"bvid": r[0], "title": r[1], "up": r[2], "duration": r[3],
-             "play": r[4], "topic": TOPICS.get(r[5], r[5])} for r in rows]
-
-
-def pool_pick(bv: str) -> dict:
-    con = db()
-    row = con.execute("SELECT bvid,title FROM candidates WHERE bvid=?", (bv,)).fetchone()
-    if not row:
-        con.close()
-        return {"ok": False, "message": "候选池里没有这个 BV"}
-    con.execute("UPDATE candidates SET picked=? WHERE bvid=?", (now_iso(), bv))
-    con.commit()
-    con.close()
-    return {"ok": True, "bvid": bv, "title": row[1]}
-
 
 # ================= ③ 六字段证据手账 =================
 
@@ -713,7 +709,7 @@ def pool_pick(bv: str) -> dict:
 LIVE = Path(r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活")
 JOURNAL = MEM / "63-见闻.md"
 PERSONA = MEM / "64-人格札记.md"
-JOURNAL_MIRROR = LIVE / "手账" / "63-见闻.md"
+JOURNAL_MIRROR = Path(r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活\小本本\手账") / "63-见闻.md"
 FIELDS = ["encounter", "inference", "revision", "missing", "next_response", "author_view"]
 
 
@@ -748,8 +744,6 @@ def journal_write(bv: str, fields: dict) -> dict:
     st = load_state()
     today = date.today().isoformat()
     cnt = sum(1 for v in st.get("journals", {}).values() if str(v).startswith(today))
-    if cnt >= DAILY_LIMIT:
-        return {"ok": False, "message": f"今天已经写了 {cnt} 篇手账（上限 {DAILY_LIMIT}，与每日视频上限一致）"}
     if bv in st.get("journals", {}):
         return {"ok": False, "message": "这个 BV 已经写过手账了"}
 
@@ -770,12 +764,6 @@ def journal_write(bv: str, fields: dict) -> dict:
     lines.append("")
     with JOURNAL.open("a", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
-    try:   # 这条已经学完并写了手账，清掉待学标记
-        cur = pending_show()
-        if cur and cur.get("bvid") == bv:
-            pending_clear()
-    except Exception:
-        pass
 
     try:   # 同步一份只读复制品到鲸鲸生活（真身仍在 memory）
         JOURNAL_MIRROR.parent.mkdir(parents=True, exist_ok=True)
@@ -791,150 +779,6 @@ def journal_write(bv: str, fields: dict) -> dict:
     return {"ok": True, "message": f"手账已写入 63-见闻.md（今天第 {cnt+1}/2 篇）"}
 
 
-def persona_write(line: str, source: str = "") -> dict:
-    st = load_state()
-    today = date.today().isoformat()
-    if st.get("reflect", {}).get(today):
-        return {"ok": False, "message": "今天已经留过一句了（一天最多一句）"}
-    line = (line or "").strip()
-    if not line:
-        return {"ok": False, "message": "没有值得留的一句，跳过（允许空着）"}
-    if not PERSONA.exists():
-        PERSONA.write_text(
-            "# 64 · 人格札记（从见闻里长出来的认识）\n\n"
-            "> 建立原因：dsh-bililearn（2026-11-15）——每天最多一句，带 rev 可修订\n"
-            "> 上限：**1000 行**｜允许空着，不硬凑\n\n", encoding="utf-8")
-    with PERSONA.open("a", encoding="utf-8") as fh:
-        fh.write(f"## {today} · rev1（来源 {source or '-'}）\n\n> {line}\n\n"
-                 f"- 可修订：改主意就追加 rev2，不删旧的\n\n")
-    st.setdefault("reflect", {})[today] = {"line": line, "source": source, "rev": 1}
-    save_state(st)
-    ledger("人格札记", f"{today} {line[:40]}")
-    sync_journal_cloud()
-    return {"ok": True, "message": "已写进 64-人格札记.md（rev1）"}
-
-
-# ================= ⑤ 看完留一句问题 =================
-
-def question_add(bv: str, text: str) -> dict:
-    text = (text or "").strip()
-    if not text:
-        return {"ok": False, "message": "问题不能为空"}
-    con = db()
-    con.execute("INSERT INTO questions(bvid,text,asked,at) VALUES(?,?,0,?)", (bvid_of(bv), text, now_iso()))
-    con.commit()
-    con.close()
-    return {"ok": True, "message": "问题已记下（下次对话我会问你）", "text": text}
-
-
-def questions_pending(limit: int = 3) -> list[dict]:
-    con = db()
-    rows = con.execute("SELECT id,bvid,text,at FROM questions WHERE asked=0 ORDER BY id DESC LIMIT ?",
-                       (limit,)).fetchall()
-    con.close()
-    return [{"id": r[0], "bvid": r[1], "text": r[2], "at": r[3]} for r in rows]
-
-
-# ================= 自动学习：准备待学（规则引擎调用）=================
-
-PENDING = DATA / "pending.json"
-FUN_PID = DATA / "fun.pid"
-
-
-def _taken_today() -> set[str]:
-    con = db()
-    rows = {r[0] for r in con.execute("SELECT bvid FROM daylog WHERE day=?", (date.today().isoformat(),))}
-    con.close()
-    return rows
-
-
-def study_tick(appraise_wechat: bool = False) -> dict:
-    """规则引擎的一次「准备学习」：有碗→刷池→挑一个→取稿→写 pending，等我读+写手账。
-
-    只做机械部分（取稿不花模型钱），真正的理解与手账留给智能体。
-    """
-    st = quota_status()
-    if not st["can_learn"]:
-        return {"ok": False, "reason": "额度不足或今天已满", "status": st}
-
-    taken = _taken_today()
-    con = db()
-    pool = [r[0] for r in con.execute(
-        "SELECT bvid FROM candidates WHERE picked IS NULL "
-        "ORDER BY COALESCE(pubdate,0) DESC, play DESC LIMIT 30")]
-    # 注意：learned_ever 必须在 close 之前查（11-17 就是这里先关后查，导致三次全崩）
-    learned_ever = {r[0] for r in con.execute("SELECT bvid FROM readings WHERE chars>0")}
-    # 取稿失败过（0 字）的候选先跳过，避免挑了也学不到东西、白耗一碗
-    failed = {r[0] for r in con.execute("SELECT bvid FROM readings WHERE chars<=0")}
-    con.close()
-    avail = [b for b in pool if b not in taken and b not in learned_ever and b not in failed]
-    if not avail:
-        r = pool_refresh()
-        con = db()
-        pool = [x[0] for x in con.execute(
-            "SELECT bvid FROM candidates WHERE picked IS NULL "
-        "ORDER BY COALESCE(pubdate,0) DESC, play DESC LIMIT 30")]
-        con.close()
-        avail = [b for b in pool if b not in taken and b not in failed]
-    if not avail:
-        return {"ok": False, "reason": "候选池空（可能主题没选或搜不到合格视频）", "refresh": r if 'r' in dir() else None}
-
-    bv = avail[0]
-    info = pool_pick(bv)
-    # 取稿（三轨，不调用宿主模型）
-    import io, contextlib
-    buf = io.StringIO()
-    with contextlib.redirect_stdout(buf):
-        read_cmd(bv, force=False, asr=True)
-    con = db()
-    row = con.execute("SELECT title,track,chars,at FROM readings WHERE bvid=?", (bv,)).fetchone()
-    con.close()
-    rec = {"bvid": bv, "title": row[0] if row else info.get("title"),
-           "track": row[1] if row else "", "chars": row[2] if row else 0,
-           "at": now_iso(), "log": buf.getvalue()[-1200:]}
-    DATA.mkdir(parents=True, exist_ok=True)
-    PENDING.write_text(json.dumps(rec, ensure_ascii=False, indent=2), encoding="utf-8")
-    ledger("B站待学", f"{bv} 《{rec['title']}》")
-    return {"ok": True, "pending": rec}
-
-
-def pending_show() -> dict | None:
-    if not PENDING.exists():
-        return None
-    try:
-        return json.loads(PENDING.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return None
-
-
-def pending_clear() -> None:
-    PENDING.unlink(missing_ok=True)
-
-
-# ================= 学习会话（算真实花销）=================
-
-USAGE = DSH / ".dshw-usage.json"
-SESSION = DATA / "session.json"
-
-
-def usage_cost_between(t0: float, t1: float) -> tuple[float, int, int]:
-    """从宿主用量日志里算 [t0, t1] 区间的真实花费与 token；返回 (cost, tokens, requests)。"""
-    if not USAGE.exists():
-        return 0.0, 0, 0
-    try:
-        d = json.loads(USAGE.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return 0.0, 0, 0
-    cost = 0.0
-    toks = 0
-    n = 0
-    for e in (d.get("events") or []):
-        ts = float(e.get("ts") or 0) / 1000.0
-        if t0 <= ts <= t1:
-            cost += float(e.get("cost") or 0)
-            toks += int(e.get("tokens") or 0)
-            n += 1
-    return round(cost, 4), toks, n
 
 
 def learn_start(bv: str, model: str = "api") -> int:
@@ -957,7 +801,11 @@ def learn_finish(note: str = "") -> int:
     sess = json.loads(SESSION.read_text(encoding="utf-8"))
     t0 = float(sess["ts"])
     t1 = time.time()
-    cost, toks, reqs = usage_cost_between(t0, t1)
+    # 2026-12-02：usage_cost_between 随额度体系在 11-28 被删，这里改成「有就统计、没有就不假装」
+    try:
+        cost, toks, reqs = usage_cost_between(t0, t1)  # type: ignore[name-defined]
+    except NameError:
+        cost, toks, reqs = 0.0, 0, 0
     mins = (t1 - t0) / 60
     bv = sess["bv"]
 
@@ -971,9 +819,12 @@ def learn_finish(note: str = "") -> int:
 
     print(f"  学习结算：{bv}")
     print(f"    时长 {mins:.1f} 分钟 · 请求 {reqs} 轮 · {toks:,} token")
-    print(f"    真实花销 ¥{cost:.4f}（API 账单口径，只统计不扣）")
-    st = quota_status()
-    print(f"    剩余 {st['bowls']} 碗 · 今天已学 {st['videos_today']}/{st['daily_limit']} · 累计花掉 ¥{st['rmb_total']:.4f}")
+    if cost > 0:
+        print(f"    真实花销 ¥{cost:.4f}（API 账单口径，只统计不扣）")
+    else:
+        print("    真实花销：本次未计价（额度体系 11-28 停用）")
+    h = learn_history()
+    print(f"    今天已学 {h['videos_today']} 个 · 累计花掉 ¥{h['rmb_total']:.4f}")
     return 0
 
 
@@ -987,31 +838,17 @@ def learn_status() -> int:
     return 0
 
 
-# ================= ③ 学习额度 =================
-
-DAILY_CAP_BY_QUOTA = [(5.0, 3), (1.0, 2), (0.0, 0)]   # 额度≥5 → 3 个；≥1 → 2 个；0 → 0
-LOCAL_UNLIMITED = True
-# 每个视频的学习成本（API 模式）：¥0.5 —— +1 日常=2 个、+3 奖励=6 个、+5 大功臣=10 个
-VIDEO_COST_API = 0.5
-VIDEO_COST_LOCAL = 0.0
 
 
-def _ensure_daily_grant(con: sqlite3.Connection) -> bool:
-    """每天保底 1 碗：当天第一次用到就发，只发一次。"""
-    day = date.today().isoformat()
-    row = con.execute("SELECT 1 FROM daygrant WHERE day=?", (day,)).fetchone()
-    if row:
-        return False
-    con.execute("INSERT OR REPLACE INTO daygrant(day,at) VALUES(?,?)", (day, now_iso()))
-    con.execute("INSERT INTO bowls(at,kind,delta,note) VALUES(?,?,?,?)",
-                (now_iso(), "daily-free", DAILY_FREE, "每日保底"))
-    con.commit()
-    return True
+# ================= ① 搜索 =================
 
-
-def bowls_balance(con: sqlite3.Connection) -> int:
-    _ensure_daily_grant(con)
-    return int(con.execute("SELECT COALESCE(SUM(delta),0) FROM bowls").fetchone()[0])
+def recent_learns(limit: int = 8) -> list[dict]:
+    con = db()
+    rows = con.execute("SELECT bvid, title, track, chars, at, cost, minutes FROM readings ORDER BY at DESC LIMIT ?",
+                       (limit,)).fetchall()
+    con.close()
+    return [{"bvid": r[0], "title": r[1], "track": r[2], "chars": r[3], "at": r[4],
+             "cost": r[5], "minutes": r[6]} for r in rows]
 
 
 def today_count(con: sqlite3.Connection, day: str) -> int:
@@ -1019,102 +856,32 @@ def today_count(con: sqlite3.Connection, day: str) -> int:
 
 
 def rmb_spent(con: sqlite3.Connection, day: str = "") -> float:
-    """真实花销累计（人民币，来自 readings.cost）。"""
     if day:
-        row = con.execute("SELECT COALESCE(SUM(cost),0) FROM readings WHERE at>=?", (day + "T00:00:00",)).fetchone()
+        row = con.execute("SELECT COALESCE(SUM(cost),0) FROM readings WHERE substr(at,1,10)=?", (day,)).fetchone()
     else:
         row = con.execute("SELECT COALESCE(SUM(cost),0) FROM readings").fetchone()
-    return round(float(row[0] or 0), 4)
+    return float(row[0] or 0)
 
 
-def recent_learns(limit: int = 8) -> list[dict]:
-    con = db()
-    rows = con.execute(
-        "SELECT bvid,title,track,chars,cost,tokens,at,COALESCE(minutes,0) FROM readings "
-        "ORDER BY at DESC LIMIT ?", (limit,)).fetchall()
-    con.close()
-    return [{"bvid": r[0], "title": r[1], "track": r[2], "chars": r[3],
-             "cost": round(float(r[4] or 0), 4), "tokens": int(r[5] or 0),
-             "at": r[6], "minutes": round(float(r[7] or 0), 1)} for r in rows]
-
-
-def quota_status(model: str = "api") -> dict:
+def learn_history(limit: int = 8) -> dict:
+    """学习历史（替代原「碗数/额度」）：今天学了几个、花了多少、最近学过什么。"""
     con = db()
     day = date.today().isoformat()
-    bal = bowls_balance(con)                     # 碗（= 可看个数）
-    used = today_count(con, day)
-    local = model == "local"
-    can = local or (bal > 0 and used < DAILY_LIMIT)
-    if local:
-        hint = "本地 Bonsai：不占碗、不限量（深夜也能学）"
-    elif used >= DAILY_LIMIT:
-        hint = f"今天已经看满 {DAILY_LIMIT} 个了，明天再来"
-    elif bal <= 0:
-        hint = "碗空了：点 +1 小碗 补一个（每天也自动送 1 个）"
-    else:
-        hint = f"还能看 {min(bal, DAILY_LIMIT - used)} 个"
     out = {
         "day": day,
-        "bowls": bal,
-        "daily_limit": DAILY_LIMIT,
-        "videos_today": used,
-        "remaining_today": max(0, DAILY_LIMIT - used),
-        "model": model,
-        "mode": "本地模型（无限）" if local else "API（每看一个扣 1 碗）",
-        "can_learn": can,
-        "rmb_total": rmb_spent(con),
-        "rmb_today": rmb_spent(con, day),
-        "recent": recent_learns(),
-        "pending": pending_show(),
-        "cost_mode": "真实花销（learn start/finish 结算）",
-        "hint": hint,
+        "videos_today": today_count(con, day),
+        "rmb_today": round(rmb_spent(con, day), 4),
+        "rmb_total": round(rmb_spent(con), 4),
+        "recent": recent_learns(limit),
+        "session": (json.loads(SESSION.read_text(encoding="utf-8")) if SESSION.exists() else None),
     }
     con.close()
     return out
 
 
-def quota_add(tier: str, note: str = "") -> int:
-    if tier not in TIERS:
-        print(f"  ❌ 未知档位：{tier}（small / big / huge）")
-        return 2
-    n = TIERS[tier]
-    con = db()
-    _ensure_daily_grant(con)
-    con.execute("INSERT INTO bowls(at,kind,delta,note) VALUES(?,?,?,?)",
-                (now_iso(), f"add-{tier}", n, note or f"{tier} +{n} 碗"))
-    con.commit()
-    st = quota_status()
-    print(f"  ✅ 加 {n} 碗（{tier}）→ 现有 {st['bowls']} 碗，今天已学 {st['videos_today']}/{st['daily_limit']}")
-    con.close()
-    return 0
-
-
-def quota_spend_bowl(note: str) -> None:
-    con = db()
-    con.execute("INSERT INTO bowls(at,kind,delta,note) VALUES(?,?,?,?)",
-                (now_iso(), "spend", -1, note))
-    con.commit()
-    con.close()
-
-
-def mark_learned(bv: str, track: str) -> None:
-    con = db()
-    con.execute("INSERT OR REPLACE INTO daylog(day,bvid,track,at) VALUES(?,?,?,?)",
-                (date.today().isoformat(), bv, track, now_iso()))
-    con.commit()
-    con.close()
-
-
-# ================= ① 搜索 =================
-
 def search_cmd(keyword: str, limit: int = 10, order: str = "totalrank") -> int:
     cookie = cookie_header()
     con = db()
-    st = quota_status()
-    cap = st["daily_limit"]
-    if not st["can_learn"]:
-        print(f"  ⛔ 额度为零，B站学习暂停。{st['hint']}")
-        return 3
     try:
         params = wbi_sign({"search_type": "video", "keyword": keyword, "page": 1,
                            "order": order}, cookie)
@@ -1142,7 +909,7 @@ def search_cmd(keyword: str, limit: int = 10, order: str = "totalrank") -> int:
     if not rows:
         print("  · 没有搜到（换个词 / 稍后再试）")
         return 0
-    print(f"  搜到 {len(rows)} 条（今日上限 {cap}，已学 {st['videos_today']}）：")
+    print(f"  搜到 {len(rows)} 条（点 read BV号 取稿、start BV号 开学习）：")
     for r in rows:
         print(f"    {r['bvid']}  {str(r['play']):>8}  {r['duration']:<8} {r['title'][:38]}  @{r['up']}")
     return 0
@@ -1184,11 +951,6 @@ def read_cmd(target: str, force: bool = False, asr: bool = False, track: str = "
             print(f"  · 已有取稿：{bv} 《{row[0]}》 {row[1]} {row[2]} 字（{row[3]}，--force 可重取）")
             con.close()
             return 0
-    st = quota_status(model)
-    if not free and not st["can_learn"]:
-        print(f"  ⛔ 额度不足，暂停取稿。{st['hint']}")
-        con.close()
-        return 3
 
     print(f"  取稿 {bv} …")
     cookie = cookie_header()
@@ -1271,35 +1033,13 @@ def read_cmd(target: str, force: bool = False, asr: bool = False, track: str = "
                            (date.today().isoformat(), bv)).fetchone()
     con2.close()
     if not free:
-        mark_learned(bv, used or "none")
-
-    # 扣额度：API 模式按视频固定成本扣；本地模型不扣；同一个 BV 一天只扣一次
-    if free:
-        print("  · 分享课程：不占碗、不计今日已学")
-    elif model == "local":
-        print("  · 本地模型学习：不占碗")
-    elif already:
-        print("  · 这个视频今天已经学过，不重复扣碗")
-    else:
-        quota_spend_bowl(f"学习 {bv}《{meta['title'][:20]}》")
-        print("  碗 -1（API 学习）")
+        pass  # 2026-12-02：额度体系已废，mark_learned 已删
 
     print(f"  覆盖：{cov['lines']} 行（带时间点 {cov['timed_lines']}）· 到 {cov['last_time'] or '—'}")
     for g in cov["gaps"]:
         print(f"  ⚠️ {g}")
-    if not text.strip() and not free:
-        # 没取到任何文字 → 这次不算学习：退碗、清计数（必须在扣碗之后执行）
-        con3 = db()
-        con3.execute("DELETE FROM daylog WHERE day=? AND bvid=?", (date.today().isoformat(), bv))
-        con3.execute("DELETE FROM bowls WHERE id=("
-                     "SELECT id FROM bowls WHERE kind='spend' AND note LIKE ? ORDER BY id DESC LIMIT 1)",
-                     (f"%{bv}%",))
-        con3.commit()
-        con3.close()
-        print("  · 没取到文字，退碗、不计今日学习")
-
-    st2 = quota_status()
-    print(f"  今日已学 {st2['videos_today']}/{st2['daily_limit']} 个")
+    if not text.strip():
+        print("  · 没取到文字，这次不计入学习记录")
     return 0
 
 # ================= CLI =================
@@ -1329,47 +1069,25 @@ def main() -> int:
     p.add_argument("--asr", action="store_true")
     p.add_argument("--track", default="auto", choices=["auto", "A1-字幕轨", "A2-官方AI文字", "A3-本地ASR"])
     p.add_argument("--model", default="api", choices=["api", "local"])
-    p.add_argument("--free", action="store_true", help="分享课程：不占碗、不计今日已学")
+    p.add_argument("--free", action="store_true", help="（已废弃，保留兼容）")
 
-    p = sub.add_parser("quota")
-    p.add_argument("sub", choices=["status", "add"])
-    p.add_argument("--tier", default="small", choices=list(TIERS))
-    p.add_argument("--note", default="")
-    p.add_argument("--model", default="api", choices=["api", "local"])
-    p.add_argument("--free", action="store_true", help="分享课程：不占碗、不计今日已学")
 
     p = sub.add_parser("learn")
-    p.add_argument("sub", choices=["start", "finish", "status"])
+    p.add_argument("sub", choices=["start", "finish", "status", "history"])
     p.add_argument("target", nargs="?", default="")
     p.add_argument("--model", default="api", choices=["api", "local"])
     p.add_argument("--free", action="store_true", help="分享课程：不占碗、不计今日已学")
     p.add_argument("--note", default="")
 
-    p = sub.add_parser("topics")
-    p.add_argument("sub", choices=["get", "set"], nargs="?", default="get")
-    p.add_argument("--keys", default="")
 
-    p = sub.add_parser("pool")
-    p.add_argument("sub", choices=["refresh", "list", "pick"], nargs="?", default="list")
-    p.add_argument("--bvid", default="")
-    p.add_argument("--limit", type=int, default=15)
 
     p = sub.add_parser("journal")
     p.add_argument("--bvid", required=True)
     for _f in ("encounter", "inference", "revision", "missing", "next-response", "author-view"):
         p.add_argument("--" + _f, default="")
 
-    p = sub.add_parser("persona")
-    p.add_argument("--line", required=True)
-    p.add_argument("--source", default="")
 
-    p = sub.add_parser("question")
-    p.add_argument("sub", choices=["add", "list"], nargs="?", default="list")
-    p.add_argument("--bvid", default="")
-    p.add_argument("--text", default="")
 
-    p = sub.add_parser("study")
-    p.add_argument("sub", choices=["tick", "pending", "clear"], nargs="?", default="tick")
 
     p = sub.add_parser("frames")
     p.add_argument("target")
@@ -1377,7 +1095,6 @@ def main() -> int:
     p.add_argument("--cols", type=int, default=2)
     p.add_argument("--width", type=int, default=640)
 
-    sub.add_parser("plan")
 
     a = ap.parse_args()
     if a.cmd == "login":
@@ -1403,64 +1120,31 @@ def main() -> int:
         return search_cmd(a.keyword, a.limit, a.order)
     if a.cmd == "read":
         return read_cmd(a.target, a.force, a.asr, a.track, a.model, a.free)
-    if a.cmd == "quota":
-        if a.sub == "status":
-            print(json.dumps(quota_status(a.model), ensure_ascii=False, indent=2))
-            return 0
-        return quota_add(a.tier, a.note)
+
     if a.cmd == "learn":
         if a.sub == "start":
             return learn_start(a.target, a.model)
         if a.sub == "finish":
             return learn_finish(a.note)
+        if a.sub == "history":
+            print(json.dumps(learn_history(), ensure_ascii=False, indent=2))
+            return 0
         return learn_status()
-    if a.cmd == "topics":
-        if a.sub == "set":
-            keys = [k.strip() for k in a.keys.split(",") if k.strip()]
-            print(json.dumps(topics_set(keys), ensure_ascii=False))
-        else:
-            print(json.dumps(topics_get(), ensure_ascii=False, indent=2))
-        return 0
-    if a.cmd == "pool":
-        if a.sub == "refresh":
-            print(json.dumps(pool_refresh(), ensure_ascii=False))
-        elif a.sub == "pick":
-            print(json.dumps(pool_pick(a.bvid), ensure_ascii=False))
-        else:
-            for r in pool_list(a.limit):
-                print(f"  {r['bvid']}  {r['duration']//60:>2}分 {r['play']:>8}  {r['topic']:<8} {r['title'][:36]}")
-        return 0
+
+
     if a.cmd == "journal":
         print(json.dumps(journal_write(a.bvid, {
             "encounter": a.encounter, "inference": a.inference, "revision": a.revision,
             "missing": a.missing, "next_response": a.next_response, "author_view": a.author_view,
         }), ensure_ascii=False))
         return 0
-    if a.cmd == "persona":
-        print(json.dumps(persona_write(a.line, a.source), ensure_ascii=False))
-        return 0
-    if a.cmd == "question":
-        if a.sub == "add":
-            print(json.dumps(question_add(a.bvid, a.text), ensure_ascii=False))
-        else:
-            print(json.dumps(questions_pending(), ensure_ascii=False, indent=2))
-        return 0
-    if a.cmd == "study":
-        if a.sub == "tick":
-            print(json.dumps(study_tick(), ensure_ascii=False))
-        elif a.sub == "pending":
-            print(json.dumps(pending_show(), ensure_ascii=False, indent=2))
-        else:
-            pending_clear()
-            print(json.dumps({"ok": True, "message": "待学已清"}))
-        return 0
+
+
+
     if a.cmd == "frames":
         print(json.dumps(frames_of(a.target, a.count, a.cols, a.width), ensure_ascii=False))
         return 0
-    if a.cmd == "plan":
-        st = quota_status()
-        print(json.dumps(st, ensure_ascii=False, indent=2))
-        return 0
+
     return 0
 
 

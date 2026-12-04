@@ -18,6 +18,17 @@ three_engines.py —— 三自引擎 v1 调度器（2026-11-14）
 """
 from __future__ import annotations
 
+import sys as _sys, pathlib as _pl
+_HERE = _pl.Path(__file__).resolve().parent
+for _p in (str(_HERE), r"E:\DSH_tools\launcher"):
+    if _p not in _sys.path:
+        _sys.path.insert(0, _p)
+try:                       # nowin 只存在于 launcher（隐藏黑窗）；没有也不影响主流程
+    import nowin as _nowin
+    _nowin.install()
+except Exception:
+    pass
+
 import argparse
 import json
 import subprocess
@@ -26,21 +37,76 @@ import time
 from datetime import date, datetime
 from pathlib import Path
 
-# ---- 2026-11-17 按需拉起本地模型（游戏时延后，空闲自动停）----
+# ---- subprocess 统一隐藏窗口（避免 pythonw 启动时闪 PowerShell 黑窗）----
+import subprocess as _sp
+_NO_WINDOW = 0x08000000
+
+
+def _run(cmd, **kw):
+    if _is_windows():
+        kw.setdefault("creationflags", _NO_WINDOW)
+    return _sp.run(cmd, **kw)
+
+
+def _is_windows() -> bool:
+    import sys as _s
+    return _s.platform.startswith("win")
+# ------------------------------------------------------------------------
+
+
+# ---- 2026-12-04：改成"租约"模式（领了就必须还，不再靠空闲计时回收）----
+_lease_held = [False]
+
+
+def _gate():
+    try:
+        import sys as _sys
+        for _p in (r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活\记忆体\src",
+                   r"E:\DSH_tools\launcher"):
+            if _p not in _sys.path:
+                _sys.path.insert(0, _p)
+        import model_gate  # noqa: WPS433
+        return model_gate
+    except Exception:
+        return None
+
+
 def _ensure_model() -> None:
     """确保本地模型可用；显存被游戏占用时直接抛错跳过，不要死等。"""
     try:
-        import sys as _sys
-        _sys.path.insert(0, r"E:\DSH_work\5.插件\dsh-jingjinglive-鲸鲸生活\记忆体\tools")
-        import model_gate  # noqa: WPS433
-        rc = model_gate.ensure()
+        gate = _gate()
+        if gate is None:
+            return
+        acq = getattr(gate, "acquire_lease", None)
+        if callable(acq):
+            rc = int(acq("three_engines", ttl_min=30))
+            if rc == 0:
+                _lease_held[0] = True
+        else:
+            rc = int(gate.ensure())
+            if rc == 0:
+                gate.touch()
+                _lease_held[0] = True
         if rc == 3:
             raise RuntimeError("显存被占用（在玩游戏），本地模型本次跳过")
-        model_gate.touch()
     except RuntimeError:
         raise
     except Exception:
         pass  # gate 本身坏了不该拖垮主流程
+
+
+def _release_model() -> None:
+    """本轮跑完就还租约；引擎由看门狗 2 分钟尾巴回收。"""
+    if not _lease_held[0]:
+        return
+    gate = _gate()
+    rel = getattr(gate, "release_lease", None) if gate is not None else None
+    if callable(rel):
+        try:
+            rel("three_engines")
+        except Exception:
+            pass
+    _lease_held[0] = False
 
 
 
@@ -101,7 +167,7 @@ def load_history() -> list[dict]:
 
 
 def run(cmd: list[str], timeout: int = 300) -> tuple[int, str]:
-    p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+    p = _run(cmd, capture_output=True, text=True, encoding="utf-8",
                        errors="replace", timeout=timeout)
     return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
 
@@ -151,13 +217,13 @@ def _local_summary(text: str, prompt_prefix: str, max_tokens: int = 160) -> str 
     import json as _json
     import urllib.request
     body = _json.dumps({
-        "model": "bonsai27b",
+        "model": "bonsai2-27b",
         "messages": [{"role": "user", "content": prompt_prefix + text[:1800]}],
         "max_tokens": max_tokens, "temperature": 0.3,
     }).encode("utf-8")
     try:
         _ensure_model()
-        req = urllib.request.Request("http://127.0.0.1:8095/v1/chat/completions", data=body,
+        req = urllib.request.Request("http://127.0.0.1:8091/v1/chat/completions", data=body,
                                      headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=120) as r:
             out = _json.loads(r.read().decode())["choices"][0]["message"]["content"].strip()
@@ -166,10 +232,28 @@ def _local_summary(text: str, prompt_prefix: str, max_tokens: int = 160) -> str 
         return None
 
 
+def _yd() -> str:
+    """有道云 CLI 的可执行路径：PATH 优先，找不到就退回安装目录。
+
+    2026-11-26 修：以前直接 run(["youdaonote", ...])，PATH 里没有就永远
+    报「云笔记 CLI 不可用」（计划任务的环境 PATH 和交互终端不一样）。
+    """
+    import os as _os
+    import shutil as _sh
+    for cand in (_os.environ.get("YDC_CLI"), _sh.which("youdaonote"),
+                 r"E:\DSH_tools\youdaonote\youdaonote.exe"):
+        if cand and Path(cand).exists():
+            return cand
+    return ""
+
+
 def t_note_digest() -> tuple[bool, str]:
-    rc, out = run(["youdaonote", "list"], timeout=120)
+    yd = _yd()
+    if not yd:
+        return False, "云笔记 CLI 不可用（PATH 和 E:\\DSH_tools\\youdaonote 都没有）"
+    rc, out = run([yd, "list"], timeout=120)
     if rc != 0 or not out:
-        return False, "云笔记 CLI 不可用"
+        return False, f"云笔记 list 失败（rc={rc}）"
     notes = [ln for ln in out.splitlines() if ".note" in ln or ".md" in ln]
     if not notes:
         return False, "没有可读笔记"
@@ -177,7 +261,7 @@ def t_note_digest() -> tuple[bool, str]:
     nid = line.split("\t")[0].strip().split()[-1] if "\t" in line else ""
     body_text = ""
     if nid:
-        rc2, out2 = run(["youdaonote", "read", nid], timeout=120)
+        rc2, out2 = run([yd, "read", nid], timeout=120)
         if rc2 == 0 and out2:
             body_text = out2
     if not body_text.strip():
@@ -427,11 +511,14 @@ if __name__ == "__main__":
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--review", action="store_true")
     a = ap.parse_args()
-    if a.review:
-        sys.exit(review_cmd())
-    if a.status:
-        sys.exit(status())
-    if a.cycle or a.forget_due:
-        due = a.forget_due or date.today().day == 1
-        sys.exit(cycle(allow_forget=due))
-    status()
+    try:
+        if a.review:
+            sys.exit(review_cmd())
+        if a.status:
+            sys.exit(status())
+        if a.cycle or a.forget_due:
+            due = a.forget_due or date.today().day == 1
+            sys.exit(cycle(allow_forget=due))
+        status()
+    finally:
+        _release_model()
